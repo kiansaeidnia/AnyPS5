@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 
+from test_optional_plt import fixture as fixture_without_unwind
+
 PT_NULL = 0
 PT_LOAD = 1
 PT_DYNAMIC = 2
@@ -31,6 +33,8 @@ LATER_FUNCTION = 0x300
 RED_ZONE_LEAF = bytes.fromhex("53 41 56 41 57 48 89 7c 24 f0 48 8b 04 24 48 8b 44 24 08 41 5f 41 5e 5b c3")
 SWITCH = bytes.fromhex("48 8d 0d 15 00 00 00 48 63 04 b9 48 01 c8 ff e0 31 c0 c3 b8 01 00 00 00 c3 90 90 90 f4 ff ff ff f7 ff ff ff")
 OVERLONG = bytes.fromhex("66" * 16 + "90")
+RED_ZONE_TLS_LEAF = bytes.fromhex("64 48 8b 04 25 00 00 00 00 48 89 44 24 f8 48 8b 44 24 f8 c3")
+NO_FUNCTION_BOUNDS = "Red-zone framing needs function bounds from the executable's .eh_frame, and it has none"
 
 
 def fixture(sce_block=True, plt_push_offset=8, gap=0, interpreter_pointer=False, data_pointer=False, gap_entry=False,
@@ -172,6 +176,8 @@ def run(relinker, work, name, built, expected_error=None, target="windows", expe
         assert result.returncode == 2 and expected_error in result.stderr and not output.exists(), (
             name, result.returncode, result.stdout, result.stderr)
     assert expected_output is None or expected_output in result.stdout, (name, result.stdout)
+    framing = [line for line in result.stdout.splitlines() if line.startswith("Red-zone framing")]
+    return (output.read_bytes() if expected_error is None else None), framing
 
 
 def taken_as_data(count, address):
@@ -219,6 +225,12 @@ def red_zone_fixture(switch=False, gap_data=False, decodable_tail=False):
     if decodable_tail:
         tail = image.index(bytes.fromhex("0f 79 c0") * 0x10)
         image[tail:tail + 0x30] = b"\x90" * 0x30
+    return image, plt
+
+
+def red_zone_tls_fixture():
+    image, plt = fixture(gap=0x80, functions=[(FUNCTION, 0x20)], tls=True)
+    image[FUNCTION:FUNCTION + len(RED_ZONE_TLS_LEAF)] = RED_ZONE_TLS_LEAF
     return image, plt
 
 
@@ -328,11 +340,41 @@ def main():
             run(relinker, work, "gap-callback-syscall-" + target,
                 fixture(sce_block=False, gap_callback_syscall_undecodable=True), "Forbidden syscall instruction", target=target)
         for name, switch, gap_data in (("data-after-plt", False, False), ("gap-data", False, True), ("jump-table", True, False)):
-            run(relinker, work, "sce-red-zone-" + name, red_zone_fixture(switch, gap_data), flags=["--windows", "--frame-red-zone"],
-                expected_output=red_zone_framed(2 if switch or gap_data else 1))
-        run(relinker, work, "sce-red-zone-jump-table-to-intel", red_zone_fixture(switch=True, decodable_tail=True),
-            flags=["--windows", "--to-intel", "--frame-red-zone"],
-            expected_output=red_zone_framed(2))
+            built = red_zone_fixture(switch, gap_data)
+            framed = run(relinker, work, "sce-red-zone-" + name, built, flags=["--windows", "--frame-red-zone"],
+                         expected_output=red_zone_framed(2 if switch or gap_data else 1))
+            assert run(relinker, work, "sce-red-zone-" + name, built) == framed, name
+            unframed, notices = run(relinker, work, "sce-red-zone-" + name, built, flags=["--windows", "--no-frame-red-zone"])
+            assert unframed != framed[0] and notices == [], (name, notices)
+        for name, switch in (("leaf", False), ("jump-table", True)):
+            built = red_zone_fixture(switch, decodable_tail=True)
+            framed = run(relinker, work, "sce-red-zone-to-intel-" + name, built, flags=["--windows", "--to-intel", "--frame-red-zone"],
+                         expected_output=red_zone_framed(2 if switch else 1))
+            assert run(relinker, work, "sce-red-zone-to-intel-" + name, built, flags=["--windows", "--to-intel"]) == framed, name
+            unframed, notices = run(relinker, work, "sce-red-zone-to-intel-" + name, built, flags=["--windows", "--to-intel", "--no-frame-red-zone"])
+            assert unframed != framed[0] and notices == [], (name, notices)
+        built = red_zone_tls_fixture()
+        run(relinker, work, "sce-red-zone-tls-framed", built, "AMD-only site bytes changed before patching", flags=["--windows", "--frame-red-zone"])
+        unframed, notices = run(relinker, work, "sce-red-zone-tls", built, flags=["--windows", "--no-frame-red-zone"])
+        assert notices == [], notices
+        default, notices = run(relinker, work, "sce-red-zone-tls", built)
+        assert default == unframed, notices
+        assert notices[0].startswith("Red-zone framing: 1 functions, 1 leaf functions keep values below RSP, 1 framed"), notices
+        assert notices[-1].startswith("Red-zone framing: writing the framed executable failed, writing it unframed: AMD-only site bytes changed before patching"), notices
+        source = work / "no-unwind.elf"
+        source.write_bytes(fixture_without_unwind())
+        converted = {}
+        for options in ((), ("--no-frame-red-zone",)):
+            output = work / "no-unwind.exe"
+            result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", *options, str(source), str(output)],
+                                    capture_output=True, text=True, timeout=20)
+            assert result.returncode == 0, (options, result.stdout, result.stderr)
+            converted[options] = output.read_bytes(), [line for line in result.stdout.splitlines() if line.startswith("Red-zone framing")]
+        assert converted[()] == (converted[("--no-frame-red-zone",)][0], ["Red-zone framing: left the executable unframed: " + NO_FUNCTION_BOUNDS]), converted[()][1]
+        assert converted[("--no-frame-red-zone",)][1] == [], converted[("--no-frame-red-zone",)][1]
+        result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--frame-red-zone", str(source), str(work / "no-unwind-framed.exe")],
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode == 2 and NO_FUNCTION_BOUNDS in result.stderr and not (work / "no-unwind-framed.exe").exists(), (result.stdout, result.stderr)
         run(relinker, work, "sce-tls-rewrite-over-lea-target", entry_overlap_fixture(),
             "TLS rewrite would overwrite an executable entry point (offset 0x304)")
     print("SCE code extent tests passed")

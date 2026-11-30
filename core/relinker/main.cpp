@@ -124,7 +124,7 @@ ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath,
     options.ToIntel = args.toIntel;
     options.ToRosetta = args.toRosetta;
     options.ToAvx = args.toAvx;
-    options.FrameRedZone = args.frameRedZone;
+    options.FrameRedZone = args.frameRedZone == Cli::RedZoneFraming::Required ? Relinker::RedZoneFraming::Required : args.frameRedZone == Cli::RedZoneFraming::WherePossible ? Relinker::RedZoneFraming::WherePossible : Relinker::RedZoneFraming::Off;
     options.SkipSyscallCheck = args.skipSyscallCheck;
     options.TrapSdkSyscallStubs = args.trapSdkSyscallStubs;
     options.FunctionSymbolRoots = args.functionSymbolRoots;

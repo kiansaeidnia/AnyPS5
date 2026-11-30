@@ -259,7 +259,25 @@ void frameRedZoneRequiresWindows() {
     expectThrows({"--frame-red-zone", "input.elf", "output.elf"}, message);
     expectThrows({"--macos", "--frame-red-zone", "input.elf", "output.elf"}, message);
     const auto ok = parse({"--windows", "--frame-red-zone", "input.elf", "output.elf"});
-    require(ok.frameRedZone && ok.toWindows, "--frame-red-zone with --windows was rejected");
+    require(ok.frameRedZone == Cli::RedZoneFraming::Required && ok.toWindows, "--frame-red-zone with --windows was rejected");
+}
+
+void frameRedZoneDefault() {
+    require(parse({"--windows", "input.elf", "output.elf"}).frameRedZone == Cli::RedZoneFraming::WherePossible, "--windows does not frame where possible by default");
+    require(parse({"--windows", "--frame-red-zone", "--frame-red-zone", "input.elf", "output.elf"}).frameRedZone == Cli::RedZoneFraming::Required, "a repeated --frame-red-zone was not kept strict");
+    for (const auto& arguments : {std::vector<std::string>{"--windows", "--no-frame-red-zone", "input.elf", "output.elf"}, std::vector<std::string>{"--no-frame-red-zone", "--windows", "input.elf", "output.elf"}})
+        require(parse(arguments).frameRedZone == Cli::RedZoneFraming::Off, "--no-frame-red-zone did not turn framing off");
+    for (const auto& target : {std::vector<std::string>{}, std::vector<std::string>{"--macos"}}) {
+        auto arguments = target;
+        arguments.insert(arguments.end(), {"input.elf", "output.elf"});
+        require(parse(arguments).frameRedZone == Cli::RedZoneFraming::Off, "a non-Windows target frames red zones");
+        arguments.insert(arguments.begin(), "--no-frame-red-zone");
+        expectThrows(arguments, "--no-frame-red-zone requires --windows");
+    }
+    const std::string conflict = "--frame-red-zone conflicts with --no-frame-red-zone";
+    expectThrows({"--windows", "--frame-red-zone", "--no-frame-red-zone", "input.elf", "output.elf"}, conflict);
+    expectThrows({"--no-frame-red-zone", "--frame-red-zone", "--windows", "input.elf", "output.elf"}, conflict);
+    expectThrows({"--no-frame-red-zone", "--frame-red-zone", "input.elf", "output.elf"}, conflict);
 }
 
 void missingPositionals() {
@@ -397,7 +415,7 @@ void verifyMode() {
     expectThrows({"--verify-patches", "p.toml", "--verify-output", "out.elf", "--exclude-sce-module", "x.prx"}, noEffect);
     expectThrows({"--verify-patches", "p.toml", "--verify-output", "out.elf", "--skip-sce-module"}, noEffect);
     expectThrows({"--verify-patches", "p.toml", "in.elf", "extra"}, "unexpected argument: extra");
-    for (const auto* option : {"--windows", "--macos", "--to-intel", "--to-rosetta", "--frame-red-zone", "--trace-imports", "--lazy-binding", "--autorun", "--registry", "--skip-syscall-check", "--no-patches"})
+    for (const auto* option : {"--windows", "--macos", "--to-intel", "--to-rosetta", "--frame-red-zone", "--no-frame-red-zone", "--trace-imports", "--lazy-binding", "--autorun", "--registry", "--skip-syscall-check", "--no-patches"})
         expectThrows({"--verify-patches", "p.toml", option, "in.elf"}, std::string(option) + " cannot be used with --verify-patches");
     expectThrows({"--verify-patches", "p.toml", "--rpath", "x", "in.elf"}, "--rpath cannot be used with --verify-patches");
     expectThrows({"--verify-patches", "p.toml", "--patches", "q.toml", "in.elf"}, "--patches cannot be used with --verify-patches");
@@ -465,6 +483,7 @@ int main() {
         windowsDiagnosticsRequiresWindows();
         windowsGuiRequiresWindows();
         frameRedZoneRequiresWindows();
+        frameRedZoneDefault();
         missingPositionals();
         windowsFixedBase();
         linuxFixedBase();

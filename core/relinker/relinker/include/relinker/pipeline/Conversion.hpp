@@ -10,13 +10,15 @@ namespace Relinker {
 
 enum class TargetSystem { Linux, Windows, MacOs };
 
+enum class RedZoneFraming { Off, WherePossible, Required };
+
 struct ConversionOptions {
     TargetSystem Target = TargetSystem::Linux;
     std::uint32_t UnusedFilterLevel = 0;
     bool ToIntel = false;
     bool ToRosetta = false;
     bool ToAvx = false;
-    bool FrameRedZone = false;
+    RedZoneFraming FrameRedZone = RedZoneFraming::Off;
     bool SkipSyscallCheck = false;
     bool TrapSdkSyscallStubs = false;
     bool FunctionSymbolRoots = false;

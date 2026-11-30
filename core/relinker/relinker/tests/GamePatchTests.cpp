@@ -490,6 +490,22 @@ std::vector<std::uint8_t> framedLeafFixture() {
     return bytes;
 }
 
+std::vector<std::uint8_t> twoFramedLeavesFixture() {
+    auto bytes = framedLeafFixture();
+    std::copy(bytes.begin() + 0x1040, bytes.begin() + 0x1059, bytes.begin() + 0x1060);
+    const auto ehFrameHeader = 64 + 7 * 56;
+    Io::WriteU64(bytes, ehFrameHeader + 32, 48);
+    Io::WriteU64(bytes, ehFrameHeader + 40, 48);
+    Io::WriteU32(bytes, 0x2860, 20);
+    Io::WriteU32(bytes, 0x2864, 0x64);
+    Io::WriteU64(bytes, 0x2868, 0x1060);
+    Io::WriteU64(bytes, 0x2870, 0x19);
+    Io::WriteU32(bytes, 0x290c, 2);
+    Io::WriteU64(bytes, 0x2920, 0x1060);
+    Io::WriteU64(bytes, 0x2928, 0x2860);
+    return bytes;
+}
+
 void framedLeafPatches() {
     TestProgress progress;
     const Conversion converter(progress);
@@ -497,7 +513,7 @@ void framedLeafPatches() {
     ConversionOptions options;
     options.TargetName = "custom-name.bin";
     options.Target = TargetSystem::Windows;
-    options.FrameRedZone = true;
+    options.FrameRedZone = RedZoneFraming::Required;
     converter.Convert(conversionInput(executable), options);
     require(progress.Messages.find("1 framed (1 without a frame pointer, 1 rsp operands moved, 2 in 1 operand stubs; 1 exits)") != std::string::npos, "the fixture's leaf was not framed with a moved displacement and an operand stub: " + progress.Messages);
     options.Patches = {entry("custom-name.bin", 0x1010, {0xcc}, {0x90})};
@@ -506,6 +522,74 @@ void framedLeafPatches() {
     rejects([&] { converter.Convert(conversionInput(executable), options); }, "overlaps red-zone moved displacement at off=0x1049 length 1");
     options.Patches = {entry("custom-name.bin", 0x104c, {0x04}, {0x0c})};
     rejects([&] { converter.Convert(conversionInput(executable), options); }, "overlaps red-zone frame site at off=0x104a length 9");
+}
+
+std::vector<std::uint8_t> convertFramed(const std::vector<std::uint8_t>& executable, const RedZoneFraming framing, const std::vector<PatchEntry>& patches, std::string& messages) {
+    TestProgress progress;
+    ConversionOptions options;
+    options.TargetName = "custom-name.bin";
+    options.Target = TargetSystem::Windows;
+    options.FrameRedZone = framing;
+    options.Patches = patches;
+    auto output = Conversion(progress).Convert(conversionInput(executable), options).Executable;
+    messages = std::move(progress.Messages);
+    return output;
+}
+
+void framedLeafWherePossible() {
+    const auto executable = framedLeafFixture();
+    std::string required;
+    std::string wherePossible;
+    std::string off;
+    const auto framed = convertFramed(executable, RedZoneFraming::Required, {}, required);
+    require(convertFramed(executable, RedZoneFraming::WherePossible, {}, wherePossible) == framed, "framing where possible wrote other bytes than --frame-red-zone");
+    require(wherePossible == required, "framing where possible reported otherwise than --frame-red-zone: " + wherePossible);
+    require(convertFramed(executable, RedZoneFraming::Off, {}, off) != framed && off.find("Red-zone framing") == std::string::npos, "the unframed conversion framed the leaf: " + off);
+    const std::vector<PatchEntry> outside{entry("custom-name.bin", 0x1010, {0xcc}, {0x90})};
+    require(convertFramed(executable, RedZoneFraming::WherePossible, outside, wherePossible) == convertFramed(executable, RedZoneFraming::Required, outside, required) && wherePossible == required,
+            "a patch outside the leaf changed framing where possible: " + wherePossible);
+    for (const auto& [patch, site] : {std::pair{entry("custom-name.bin", 0x1049, {0xf0}, {0xe8}), "red-zone moved displacement at off=0x1049 length 1"},
+                                      std::pair{entry("custom-name.bin", 0x104c, {0x04}, {0x0c}), "red-zone frame site at off=0x104a length 9"}}) {
+        const auto unframed = convertFramed(executable, RedZoneFraming::Off, {patch}, off);
+        require(convertFramed(executable, RedZoneFraming::WherePossible, {patch}, wherePossible) == unframed, "a patch over the frame did not leave the leaf unframed");
+        require(wherePossible.find(std::string("overlaps ") + site + "; framing again with frame sites and moved displacements that avoid every patched range\n") != std::string::npos &&
+                wherePossible.find("1 leaf functions keep values below RSP, 0 framed") != std::string::npos && wherePossible.find("Red-zone framing: skipped 1: overlaps another stub\n") != std::string::npos,
+                "framing where possible did not report the patched leaf: " + wherePossible);
+    }
+    const auto twoLeaves = twoFramedLeavesFixture();
+    convertFramed(twoLeaves, RedZoneFraming::Required, {}, required);
+    require(required.find("2 functions, 2 leaf functions keep values below RSP, 2 framed") != std::string::npos, "the two-leaf fixture was not framed twice: " + required);
+    const std::vector<PatchEntry> overFirst{entry("custom-name.bin", 0x1049, {0xf0}, {0xe8})};
+    require(convertFramed(twoLeaves, RedZoneFraming::WherePossible, overFirst, wherePossible) != convertFramed(twoLeaves, RedZoneFraming::Off, overFirst, off), "framing again left the leaf without a patch unframed");
+    require(wherePossible.find("2 functions, 2 leaf functions keep values below RSP, 1 framed") != std::string::npos && wherePossible.find("Red-zone framing: skipped 1: overlaps another stub\n") != std::string::npos,
+            "framing again did not keep the leaf without a patch framed: " + wherePossible);
+    const auto plain = conversionFixture();
+    TestProgress progress;
+    ConversionOptions options;
+    options.TargetName = "custom-name.bin";
+    options.Target = TargetSystem::Windows;
+    options.FrameRedZone = RedZoneFraming::Required;
+    rejects([&] { Conversion(progress).Convert(conversionInput(plain), options); }, "Red-zone framing needs function bounds from the executable's .eh_frame, and it has none");
+    require(convertFramed(plain, RedZoneFraming::WherePossible, {}, wherePossible) == convertFramed(plain, RedZoneFraming::Off, {}, off), "an executable without function bounds was not left unframed");
+    require(wherePossible.find("Red-zone framing: left the executable unframed: Red-zone framing needs function bounds from the executable's .eh_frame, and it has none\n") != std::string::npos,
+            "no notice for an executable without function bounds: " + wherePossible);
+    auto cut = framedLeafFixture();
+    Io::WriteU64(cut, 0x2850, 12);
+    bool refused = false;
+    try {
+        Conversion(progress).Convert(conversionInput(cut), options);
+    } catch (const std::exception& error) {
+        refused = std::string(error.what()).find("Cannot decode instruction: Instruction truncated") != std::string::npos;
+    }
+    require(refused, "--frame-red-zone accepted a function range that ends inside an instruction");
+    require(convertFramed(cut, RedZoneFraming::WherePossible, {}, wherePossible) == convertFramed(cut, RedZoneFraming::Off, {}, off), "a framing error did not leave the executable unframed");
+    require(wherePossible.find("Red-zone framing: left the executable unframed: Cannot decode instruction: Instruction truncated") != std::string::npos,
+            "no notice for a framing error: " + wherePossible);
+    options.Target = TargetSystem::Linux;
+    for (const auto framing : {RedZoneFraming::WherePossible, RedZoneFraming::Required}) {
+        options.FrameRedZone = framing;
+        rejects([&] { Conversion(progress).Convert(conversionInput(framedLeafFixture()), options); }, "Red-zone framing requires a Windows target");
+    }
 }
 
 void targets() {
@@ -786,6 +870,7 @@ int main() {
         overlapWithWriters();
         conversion();
         framedLeafPatches();
+        framedLeafWherePossible();
         targets();
         verify();
         rangeFailureInVerify();

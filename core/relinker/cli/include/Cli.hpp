@@ -9,6 +9,8 @@
 
 namespace Cli {
 
+enum class RedZoneFraming { Off, WherePossible, Required };
+
 struct Args {
     bool showHelp = false;
     bool showVersion = false;
@@ -19,7 +21,7 @@ struct Args {
     bool toIntel = false;
     bool toRosetta = false;
     bool toAvx = false;
-    bool frameRedZone = false;
+    RedZoneFraming frameRedZone = RedZoneFraming::Off;
     bool writeRegistry = false;
     bool toWindows = false;
     bool toMacos = false;

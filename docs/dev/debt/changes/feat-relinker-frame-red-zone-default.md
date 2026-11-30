@@ -1,0 +1,9 @@
+# relinker
+
+## change A game patch over a framed site or a moved displacement is refused
+
+- An RSP operand that `--frame-red-zone` cannot move in place, an 8-bit displacement the shift takes past 0x7f or one without a displacement, moves to a stub with the instructions after it, or else before it, up to five bytes and is re-encoded there with the moved displacement ([framer](../../../core/relinker/codegen/src/x86/RedZoneFramer.cpp)). A RIP-relative instruction is taken into that stub only when the site cannot reach five bytes without it, and its displacement is relocated to the stub. The leaf is skipped when that site would take in a branch target, a branch or ret, or another site, and when the operand is EVEX, whose 8-bit displacement is scaled. `--frame-red-zone` refuses a game patch over a framed site or a moved displacement; the default framing frames again with sites and moved displacements that avoid every patched range, and leaves a leaf unframed when it cannot frame it that way.
+
+## add Functional
+
+- Where `--frame-red-zone` would stop with an error other than a game patch over a frame, the [default framing](../../../core/relinker/relinker/src/pipeline/Conversion.cpp) of `--windows` prints a notice and leaves the whole executable unframed, with the red zone that Windows exception dispatch can overwrite: for an executable without `.eh_frame` function bounds, for any other relinker or codegen error while framing, such as a function range in `.eh_frame` that ends inside an instruction, and when writing the framed executable fails, as it does when a frame site covers a guest `fs` instruction that the Windows TLS rewrite changes. If the unframed executable cannot be written either, the conversion fails with that error. Bundled modules and the web converter's output are never framed. Elsewhere the `--frame-red-zone` entries below apply to it, and how many leaves get a frame is title-specific.

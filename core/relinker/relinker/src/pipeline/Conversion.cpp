@@ -65,7 +65,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     if (options.ToRosetta && (!options.ToIntel || options.Target == TargetSystem::Windows)) throw Domain::RelinkerException("Rosetta conversion requires Intel lowering and a non-Windows target");
     if (options.ToAvx && (!options.ToIntel || options.Target != TargetSystem::MacOs)) throw Domain::RelinkerException("AVX conversion requires Intel lowering and a macOS target: only the macOS runtime skips the host CPU check");
     if (options.UnusedFilterLevel > 2) throw Domain::RelinkerException("Unused NID filter level must be 0, 1 or 2");
-    if (options.FrameRedZone && options.Target != TargetSystem::Windows) throw Domain::RelinkerException("Red-zone framing requires a Windows target: only Windows exception dispatch writes below RSP");
+    if (options.FrameRedZone != RedZoneFraming::Off && options.Target != TargetSystem::Windows) throw Domain::RelinkerException("Red-zone framing requires a Windows target: only Windows exception dispatch writes below RSP");
     if (input.InputPath.empty() || input.OutputPath.empty()) throw Domain::RelinkerException("Input and output names are required");
     if (input.InputPath.lexically_normal() == input.OutputPath.lexically_normal()) throw Domain::RelinkerException("Executable output would overwrite the input executable");
     if (!input.Modules.empty() && input.ModuleRoot.empty()) throw Domain::RelinkerException("Module root is required");
@@ -139,28 +139,64 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     }
     const auto intelSites = trampolines.size();
     std::vector<Codegen::RedZoneDisplacement> displacements;
-    if (options.FrameRedZone) {
-        const Relinker::ElfReader reader(sourceBytes);
-        const auto headers = reader.ReadProgramHeaders();
-        std::vector<Domain::ProgramHeader> codeSegments;
-        for (const auto& header : headers) if (header.Type == 1 && (header.Flags & 1) != 0) codeSegments.push_back(header);
-        const auto regions = Relinker::UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), headers, {}, {});
-        std::vector<Codegen::RedZoneFunction> functions;
-        for (const auto& region : regions) functions.push_back({region.Begin, region.End});
-        if (functions.empty()) throw Domain::RelinkerException("Red-zone framing needs function bounds from the executable's .eh_frame, and it has none");
-        const auto [pltGot, pltRelocationsSize] = ReadPltBounds(reader, headers);
-        const auto tables = dataTables ? *dataTables : Relinker::DataTableRanges(reader.GetRawBytes(), headers, regions, pltGot, pltRelocationsSize);
+    std::optional<std::vector<std::uint8_t>> unframedSource;
+    if (options.FrameRedZone != RedZoneFraming::Off) {
+        const auto required = options.FrameRedZone == RedZoneFraming::Required;
         Codegen::RedZoneFrameReport report;
-        auto framed = Codegen::FrameRedZoneFunctions(sourceBytes, codeSegments, functions, trampolines, report, displacements, tables);
-        for (const auto& moved : displacements) {
-            if (moved.Offset > sourceBytes.size() || moved.Bytes.size() > sourceBytes.size() - moved.Offset)
-                throw Domain::RelinkerException("Red-zone displacement exceeds source image", moved.Offset);
-            std::copy(moved.Bytes.begin(), moved.Bytes.end(), sourceBytes.begin() + static_cast<std::ptrdiff_t>(moved.Offset));
+        std::vector<Codegen::TrampolineSite> framed;
+        bool unframed = false;
+        const auto leaveUnframed = [&](const char* reason, const bool hasOffset, const std::uint64_t offset) {
+            std::ostringstream message;
+            message << "Red-zone framing: left the executable unframed: " << reason;
+            if (hasOffset) message << " (offset 0x" << std::hex << offset << ")";
+            message << '\n';
+            inputProgress.Message(message.str());
+            displacements.clear();
+            unframed = true;
+        };
+        try {
+            const Relinker::ElfReader reader(sourceBytes);
+            const auto headers = reader.ReadProgramHeaders();
+            std::vector<Domain::ProgramHeader> codeSegments;
+            for (const auto& header : headers) if (header.Type == 1 && (header.Flags & 1) != 0) codeSegments.push_back(header);
+            const auto regions = Relinker::UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), headers, {}, {});
+            std::vector<Codegen::RedZoneFunction> functions;
+            for (const auto& region : regions) functions.push_back({region.Begin, region.End});
+            if (functions.empty()) throw Domain::RelinkerException("Red-zone framing needs function bounds from the executable's .eh_frame, and it has none");
+            const auto [pltGot, pltRelocationsSize] = ReadPltBounds(reader, headers);
+            const auto tables = dataTables ? *dataTables : Relinker::DataTableRanges(reader.GetRawBytes(), headers, regions, pltGot, pltRelocationsSize);
+            framed = Codegen::FrameRedZoneFunctions(sourceBytes, codeSegments, functions, trampolines, report, displacements, tables);
+            if (!required && !patchedRanges.empty()) {
+                try {
+                    GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.RedZoneSites = framed, .RedZoneDisplacements = displacements});
+                } catch (const Domain::RelinkerException& error) {
+                    inputProgress.Message(std::string("Red-zone framing: ") + error.what() + "; framing again with frame sites and moved displacements that avoid every patched range\n");
+                    auto avoided = trampolines;
+                    for (const auto& range : patchedRanges) avoided.push_back({range.Offset, range.VirtualAddress, static_cast<std::size_t>(range.Length), {}, {}, 0});
+                    report = {};
+                    displacements.clear();
+                    framed = Codegen::FrameRedZoneFunctions(sourceBytes, codeSegments, functions, avoided, report, displacements, tables);
+                    GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.RedZoneSites = framed, .RedZoneDisplacements = displacements});
+                }
+            }
+            for (const auto& moved : displacements)
+                if (moved.Offset > sourceBytes.size() || moved.Bytes.size() > sourceBytes.size() - moved.Offset)
+                    throw Domain::RelinkerException("Red-zone displacement exceeds source image", moved.Offset);
+        } catch (const Domain::RelinkerException& error) {
+            if (required) throw;
+            leaveUnframed(error.what(), error.HasFailureOffset, error.FailureOffset);
+        } catch (const Codegen::CodegenException& error) {
+            if (required) throw;
+            leaveUnframed(error.what(), error.FailureOffset != 0, error.FailureOffset);
         }
-        { std::ostringstream message; message << "Red-zone framing: " << report.Functions << " functions, " << report.RedZoneFunctions << " leaf functions keep values below RSP, " << report.Framed << " framed (" << report.FramedWithoutFramePointer << " without a frame pointer, " << report.MovedOperands << " rsp operands moved, " << report.StubbedOperands << " in " << report.OperandStubs << " operand stubs; " << report.Exits << " exits)\n"; inputProgress.Message(message.str()); }
-        if (report.WidenedPrologues != 0 || report.WidenedExits != 0) { std::ostringstream message; message << "Red-zone framing: " << report.WidenedPrologues << " prologues widened over the instructions after them and " << report.WidenedExits << " exits over the instructions before them, as they were shorter than a jump (" << report.WidenedOperands << " rsp operands moved into their stubs)\n"; inputProgress.Message(message.str()); }
-        for (const auto& [reason, count] : report.Skipped) { std::ostringstream message; message << "Red-zone framing: skipped " << count << ": " << reason << '\n'; inputProgress.Message(message.str()); }
-        trampolines.insert(trampolines.end(), std::make_move_iterator(framed.begin()), std::make_move_iterator(framed.end()));
+        if (!unframed) {
+            if (!required && (!framed.empty() || !displacements.empty())) unframedSource = sourceBytes;
+            for (const auto& moved : displacements) std::copy(moved.Bytes.begin(), moved.Bytes.end(), sourceBytes.begin() + static_cast<std::ptrdiff_t>(moved.Offset));
+            { std::ostringstream message; message << "Red-zone framing: " << report.Functions << " functions, " << report.RedZoneFunctions << " leaf functions keep values below RSP, " << report.Framed << " framed (" << report.FramedWithoutFramePointer << " without a frame pointer, " << report.MovedOperands << " rsp operands moved, " << report.StubbedOperands << " in " << report.OperandStubs << " operand stubs; " << report.Exits << " exits)\n"; inputProgress.Message(message.str()); }
+            if (report.WidenedPrologues != 0 || report.WidenedExits != 0) { std::ostringstream message; message << "Red-zone framing: " << report.WidenedPrologues << " prologues widened over the instructions after them and " << report.WidenedExits << " exits over the instructions before them, as they were shorter than a jump (" << report.WidenedOperands << " rsp operands moved into their stubs)\n"; inputProgress.Message(message.str()); }
+            for (const auto& [reason, count] : report.Skipped) { std::ostringstream message; message << "Red-zone framing: skipped " << count << ": " << reason << '\n'; inputProgress.Message(message.str()); }
+            trampolines.insert(trampolines.end(), std::make_move_iterator(framed.begin()), std::make_move_iterator(framed.end()));
+        }
     }
     GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.RelinkPatches = result.Patches, .RelaData = result.DynamicSection.RelaData, .RelaPltData = result.DynamicSection.RelaPltData, .RedZoneSites = std::span<const Codegen::TrampolineSite>(trampolines).subspan(intelSites), .RedZoneDisplacements = displacements});
 
@@ -214,7 +250,24 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
             for (auto& patch : appliedPatches)
                 if (patch.Target == options.TargetName) patch.OutputRva = image.GetRva(patch.VirtualAddress);
         }
-        executableBytes = patcher->Patch(std::move(sourceBytes), result.OriginalHeaders, result.DynamicSection, result.OriginalPltGotVaddr, options.RunPath, options.LazyBinding, options.WindowsDiagnostics, trampolines);
+        const auto patchUnframed = [&](const char* reason, const bool hasOffset, const std::uint64_t offset) {
+            std::ostringstream message;
+            message << "Red-zone framing: writing the framed executable failed, writing it unframed: " << reason;
+            if (hasOffset) message << " (offset 0x" << std::hex << offset << ")";
+            message << '\n';
+            inputProgress.Message(message.str());
+            trampolines.erase(trampolines.begin() + static_cast<std::ptrdiff_t>(intelSites), trampolines.end());
+            executableBytes = patcher->Patch(std::move(*unframedSource), result.OriginalHeaders, result.DynamicSection, result.OriginalPltGotVaddr, options.RunPath, options.LazyBinding, options.WindowsDiagnostics, trampolines);
+        };
+        try {
+            executableBytes = patcher->Patch(std::move(sourceBytes), result.OriginalHeaders, result.DynamicSection, result.OriginalPltGotVaddr, options.RunPath, options.LazyBinding, options.WindowsDiagnostics, trampolines);
+        } catch (const Domain::RelinkerException& error) {
+            if (!unframedSource) throw;
+            patchUnframed(error.what(), error.HasFailureOffset, error.FailureOffset);
+        } catch (const Codegen::CodegenException& error) {
+            if (!unframedSource) throw;
+            patchUnframed(error.what(), error.FailureOffset != 0, error.FailureOffset);
+        }
     } catch (Domain::RelinkerException& error) {
         if (error.InputPath.empty()) error.InputPath = Io::Utf8Path(input.InputPath);
         throw;

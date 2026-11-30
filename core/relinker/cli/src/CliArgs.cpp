@@ -26,6 +26,9 @@ const char* Usage() {
            "  --to-avx                       Convert as --to-intel and lower BMI1, BMI2, LZCNT, MOVBE, CLWB and RDPID for\n"
            "                                 CPUs with AVX but without AVX2. Implies --to-intel. Requires --macos.\n"
            "  --frame-red-zone               Windows: give leaf functions a frame so an exception on a guest thread can unwind.\n"
+           "                                 The default with --windows; the flag makes a framing failure or a game patch\n"
+           "                                 over a frame an error instead of leaving those leaves unframed.\n"
+           "  --no-frame-red-zone            Windows: leave leaf functions unframed.\n"
            "  --rpath <path>                 System library search path. Default: $ORIGIN/libs.\n"
            "  --omit-unavailable-dependencies Linux: leave out a module dependency that no module provides, no import uses\n"
            "                                 and no run path directory holds at conversion time.\n"
@@ -75,7 +78,7 @@ namespace {
 constexpr std::string_view kVerifyRejectedOptions[] = {
     "--dry-run", "--dry-run-json",
     "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--macos-fixed-base",
-    "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
+    "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--no-frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
     "--rpath", "--registry", "--omit-unavailable-dependencies", "--lazy-binding", "--autorun", "--patches", "--no-patches",
 };
 
@@ -105,6 +108,8 @@ Args ParseArgs(int argc, char* argv[]) {
     bool unusedFilterSpecified = false;
     bool runPathSpecified = false;
     bool sceModulePathSpecified = false;
+    bool frameRedZone = false;
+    bool noFrameRedZone = false;
     bool optionsEnded = false;
     std::vector<std::string> givenOptions;
     const auto addPositional = [&](const std::string& path) {
@@ -172,7 +177,9 @@ Args ParseArgs(int argc, char* argv[]) {
         } else if (arg == "--to-intel") {
             args.toIntel = true;
         } else if (arg == "--frame-red-zone") {
-            args.frameRedZone = true;
+            frameRedZone = true;
+        } else if (arg == "--no-frame-red-zone") {
+            noFrameRedZone = true;
         } else if (arg == "--to-rosetta") {
             args.toRosetta = true;
             args.toIntel = true;
@@ -267,8 +274,13 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error("--to-avx requires --macos");
     if (args.windowsDiagnostics && !args.toWindows)
         throw std::runtime_error("--windows-diagnostics requires --windows");
-    if (args.frameRedZone && !args.toWindows)
+    if (frameRedZone && noFrameRedZone)
+        throw std::runtime_error("--frame-red-zone conflicts with --no-frame-red-zone");
+    if (frameRedZone && !args.toWindows)
         throw std::runtime_error("--frame-red-zone requires --windows");
+    if (noFrameRedZone && !args.toWindows)
+        throw std::runtime_error("--no-frame-red-zone requires --windows");
+    if (args.toWindows) args.frameRedZone = frameRedZone ? RedZoneFraming::Required : noFrameRedZone ? RedZoneFraming::Off : RedZoneFraming::WherePossible;
 
     if (args.windowsGui && !args.toWindows)
         throw std::runtime_error("--windows-gui requires --windows");
